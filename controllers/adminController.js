@@ -191,13 +191,6 @@ class AdminController {
       } catch (emailError) {
         console.error('Failed to send OTP email:', emailError);
       }
-      
-      // Also log OTP to console for development
-      console.log('\n========================================');
-      console.log(`[OTP GENERATED] User: ${name} (${email})`);
-      console.log(`OTP: ${otp}`);
-      console.log(`Valid for 7 days`);
-      console.log('========================================\n');
 
       // Get created user
       const user = await User.findById(userId);
@@ -214,8 +207,7 @@ class AdminController {
           department: user.department,
           section: user.section,
           degree: user.degree
-        },
-        otp: process.env.NODE_ENV === 'development' ? otp : undefined // Only show OTP in dev mode
+        }
       });
     } catch (error) {
       console.error('Create user error:', error);
@@ -241,13 +233,14 @@ class AdminController {
           return res.status(403).json({ error: 'You can only update users in your institution' });
         }
         // Prevent changing college_name to another institution
-        if (updateData.college_name && updateData.college_name !== currentUser.college_name) {
+        if (updateData.college_name !== undefined && updateData.college_name !== currentUser.college_name) {
           return res.status(403).json({ error: 'You cannot move users to another institution' });
         }
-        // Prevent promoting to college_admin
-        if (updateData.role === 'college_admin') {
-          return res.status(403).json({ error: 'You cannot promote users to college admin' });
+        if ((updateData.role !== undefined && updateData.role !== targetUser.role) ||
+            updateData.role_id !== undefined) {
+          return res.status(403).json({ error: 'Only platform admins can change roles' });
         }
+        delete updateData.role;
       }
 
       // Remove password from update if present (should be separate endpoint)
@@ -371,7 +364,11 @@ class AdminController {
 
   static async getColleges(req, res) {
     try {
-      // Use institutions instead of getting from users
+      if (req.user.role === 'college_admin') {
+        const name = req.user.college_name?.trim();
+        if (!name) return res.status(403).json({ error: 'Institution required' });
+        return res.json({ colleges: [name] });
+      }
       const Institution = require('../models/Institution');
       const institutions = await Institution.getAll();
       const colleges = institutions.map(i => i.name);
@@ -488,16 +485,8 @@ class AdminController {
         console.error('Failed to resend OTP email:', emailError);
       }
 
-      // Log OTP to console for development
-      console.log('\n========================================');
-      console.log(`[OTP RESENT] User: ${user.name} (${user.email})`);
-      console.log(`New OTP: ${otp}`);
-      console.log(`Valid for 7 days`);
-      console.log('========================================\n');
-
       res.json({
-        message: 'OTP has been resent successfully',
-        otp: process.env.NODE_ENV === 'development' ? otp : undefined
+        message: 'OTP has been resent successfully'
       });
     } catch (error) {
       console.error('Resend OTP error:', error);

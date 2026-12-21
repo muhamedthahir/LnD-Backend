@@ -191,7 +191,7 @@ class Institution {
 
   static async getAdmins(institutionId) {
     const [rows] = await pool.execute(
-      `SELECT u.* FROM users u
+      `SELECT u.id, u.name, u.email FROM users u
        INNER JOIN institutions i ON u.college_name = i.name
        WHERE i.id = ? AND u.role = 'college_admin'
        ORDER BY u.created_at ASC`,

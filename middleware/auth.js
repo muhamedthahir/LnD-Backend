@@ -38,6 +38,10 @@ const authenticate = async (req, res, next) => {
       });
     }
 
+    if (user.role === 'college_admin' && !user.college_name?.trim()) {
+      return res.status(403).json({ error: 'Institution assignment required' });
+    }
+
     // Attach user to request object
     req.user = {
       id: user.id,

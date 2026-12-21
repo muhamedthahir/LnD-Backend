@@ -234,6 +234,10 @@ class GroupController {
           // Check if user exists
           let user = await User.findByEmail(email);
           
+          if (user && (user.role !== 'student' || user.college_name !== group.college_name)) {
+            errors.push(`Row ${i + 2}: Student is unavailable for this group`);
+            continue;
+          }
           if (!user) {
             // Generate OTP for new user
             const otp = generateOTP();
@@ -263,9 +267,6 @@ class GroupController {
             } catch (emailError) {
               console.error(`Failed to send OTP email to ${email}:`, emailError);
             }
-            
-            // Also log OTP to console for development
-            console.log(`\n[OTP GENERATED] User: ${name} (${email}) - OTP: ${otp}\n`);
           }
 
           // Add to group
@@ -285,16 +286,12 @@ class GroupController {
         const Enrollment = require('../models/Enrollment');
         const pool = require('../config/db');
         
-        // Find all published administrations where multiple members of this group are enrolled
+        // Use explicit group assignments so shared students never link unrelated courses.
         const [administrations] = await pool.execute(
-          `SELECT ca.id, ca.course_id, ca.status, COUNT(DISTINCT e.student_id) as group_member_count
-           FROM course_administrations ca
-           INNER JOIN enrollments e ON e.administration_id = ca.id
-           INNER JOIN group_members gm ON e.student_id = gm.user_id AND gm.group_id = ?
-           WHERE ca.status = 'published'
-           GROUP BY ca.id, ca.course_id, ca.status
-           HAVING group_member_count >= 2`,
-          [group_id]
+          `SELECT ca.id, ca.course_id FROM course_administrations ca
+           JOIN administration_groups ag ON ag.administration_id = ca.id
+           WHERE ag.group_id = ? AND ca.college = ? AND ca.status = 'published'`,
+          [group_id, group.college_name]
         );
 
         // Enroll all new users in these administrations
@@ -372,22 +369,32 @@ class GroupController {
         return res.status(403).json({ error: 'You can only modify groups from your institution' });
       }
 
+      if (![addUserIds, removeUserIds].every(ids => Array.isArray(ids) &&
+          ids.every(value => Number.isSafeInteger(value) && value > 0))) {
+        return res.status(400).json({ error: 'Invalid student selection' });
+      }
+      const ids = [...new Set([...addUserIds, ...removeUserIds])];
+      if (ids.length) {
+        const [students] = await pool.query(
+          "SELECT id FROM users WHERE college_name = ? AND role = 'student' AND id IN (?)",
+          [group.college_name, ids]
+        );
+        if (students.length !== ids.length) {
+          return res.status(403).json({ error: 'Only students from this institution can be selected' });
+        }
+      }
+
       // Add new members to group
       if (addUserIds.length > 0) {
         await Group.addMembers(id, addUserIds);
         
         // Automatically enroll new members in courses linked to this group
-        // Find all published administrations where multiple members of this group are enrolled
-        // This indicates the group was selected for that administration
+        // Use explicit group assignments so shared students never link unrelated courses.
         const [administrations] = await pool.execute(
-          `SELECT ca.id, ca.course_id, ca.status, COUNT(DISTINCT e.student_id) as group_member_count
-           FROM course_administrations ca
-           INNER JOIN enrollments e ON e.administration_id = ca.id
-           INNER JOIN group_members gm ON e.student_id = gm.user_id AND gm.group_id = ?
-           WHERE ca.status = 'published'
-           GROUP BY ca.id, ca.course_id, ca.status
-           HAVING group_member_count >= 2`,
-          [id]
+          `SELECT ca.id, ca.course_id FROM course_administrations ca
+           JOIN administration_groups ag ON ag.administration_id = ca.id
+           WHERE ag.group_id = ? AND ca.college = ? AND ca.status = 'published'`,
+          [id, group.college_name]
         );
 
         // For each administration, enroll the new users
@@ -410,15 +417,11 @@ class GroupController {
 
       // Remove members from group
       if (removeUserIds.length > 0) {
-        // First, find all administrations linked to this group before removing members
         const [administrations] = await pool.execute(
-          `SELECT DISTINCT ca.id, ca.course_id
-           FROM course_administrations ca
-           INNER JOIN enrollments e ON e.administration_id = ca.id
-           INNER JOIN group_members gm ON e.student_id = gm.user_id AND gm.group_id = ?
-           GROUP BY ca.id, ca.course_id
-           HAVING COUNT(DISTINCT e.student_id) >= 2`,
-          [id]
+          `SELECT ca.id FROM course_administrations ca
+           JOIN administration_groups ag ON ag.administration_id = ca.id
+           WHERE ag.group_id = ? AND ca.college = ?`,
+          [id, group.college_name]
         );
 
         // Remove members from group
@@ -432,8 +435,11 @@ class GroupController {
             const [enrollments] = await pool.execute(
               `SELECT id FROM enrollments 
                WHERE student_id = ? AND administration_id = ? 
-               AND status != 'Expired'`,
-              [userId, admin.id]
+               AND status != 'Expired' AND NOT EXISTS (
+                 SELECT 1 FROM administration_groups ag JOIN group_members gm ON gm.group_id = ag.group_id
+                 WHERE ag.administration_id = ? AND gm.user_id = ?
+               )`,
+              [userId, admin.id, admin.id, userId]
             );
             
             // Mark as expired

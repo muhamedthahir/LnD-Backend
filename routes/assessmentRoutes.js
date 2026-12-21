@@ -49,6 +49,7 @@ router.delete('/administrators/:id', authenticate, authorize('primary_admin', 'c
 
 // User Mapping (Admin)
 router.post('/administrators/invite', authenticate, authorize('primary_admin', 'college_admin'), scope('config', req => req.body.administrator_id), assessmentController.inviteUsers);
+router.get('/administrators/:administrator_id/eligible-students', authenticate, authorize('primary_admin', 'college_admin'), scope('config', req => req.params.administrator_id), assessmentController.getEligibleStudents);
 router.get('/administrators/:administrator_id/users', authenticate, authorize('primary_admin', 'college_admin'), scope('config', req => req.params.administrator_id), assessmentController.getUserMappings);
 router.get('/administrators/:administrator_id/report', authenticate, authorize('primary_admin', 'college_admin'), scope('config', req => req.params.administrator_id), assessmentController.downloadAssessmentReport);
 router.get('/mappings/:mapping_id/result', authenticate, scope('mapping', req => req.params.mapping_id), assessmentController.getAssessmentResult);
@@ -60,6 +61,8 @@ router.post('/user-mappings/:mapping_id/refresh-violation', authenticate, author
 router.post('/user-mappings/:mapping_id/extend-time', authenticate, authorize('primary_admin', 'college_admin'), scope('mapping', req => req.params.mapping_id), assessmentController.extendTime);
 router.delete('/user-mappings/:mapping_id', authenticate, authorize('primary_admin', 'college_admin'), scope('mapping', req => req.params.mapping_id), assessmentController.deleteUserMapping);
 router.post('/user-mappings/:mapping_id/send-invitation', authenticate, authorize('primary_admin', 'college_admin'), scope('mapping', req => req.params.mapping_id), assessmentController.sendInvitation);
+router.get('/administrators/:administrator_id/invitations', authenticate, authorize('primary_admin', 'college_admin'), scope('config', req => req.params.administrator_id), assessmentController.getInvitationSummary);
+router.post('/administrators/:administrator_id/send-all-invitations', authenticate, authorize('primary_admin', 'college_admin'), scope('config', req => req.params.administrator_id), assessmentController.sendAllInvitations);
 
 // =====================================================
 // USER ROUTES - Assessment Taking

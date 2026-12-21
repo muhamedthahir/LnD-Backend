@@ -220,7 +220,7 @@ class AssessmentSegment {
     const safeSegmentDuration = segment_duration !== undefined ? segment_duration : null;
     const safeAllowBackNavigation = allow_back_navigation !== undefined ? allow_back_navigation : null;
     const safeIsLocked = is_locked !== undefined ? is_locked : null;
-    const safeNegativeMarkingEnabled = negative_marking_enabled !== undefined ? negative_marking_enabled : null;
+    const safeNegativeMarkingEnabled = negative_marking_enabled !== undefined ? negative_marking_enabled : segment.negative_marking_enabled;
     const safeQuestionSource = question_source !== undefined ? question_source : null;
     // question_bank_id is set directly (null allowed) so switching to POOL can clear the bank
     const safeQuestionBankId = question_source === 'BANK'

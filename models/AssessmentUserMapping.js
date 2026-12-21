@@ -4,6 +4,7 @@ const { v4: uuidv4 } = require('uuid');
 const { resolveSegmentQuestionWeight } = require('../utils/assessmentScoring');
 const { isAssessmentExpired, isAssessmentNotStartedYet } = require('../utils/assessmentConfigUtils');
 const { AssessmentSegmentProgress } = require('./AssessmentConfigs');
+const { isReleased } = require('../utils/resultRelease');
 
 class AssessmentUserMapping {
   /**
@@ -155,26 +156,56 @@ class AssessmentUserMapping {
   /**
    * Bulk invite users
    */
-  static async bulkInvite(assessment_administrator_id, user_ids) {
-    const results = {
-      success: [],
-      failed: []
-    };
-
-    for (const user_id of user_ids) {
+  static async bulkInvite(administratorId, userIds, college = null) {
+    const results = { success: [], skipped: [], failed: [] };
+    for (const userId of new Set(userIds.map(Number))) {
       try {
-        const mapping = await this.create({
-          assessment_administrator_id,
-          user_id,
-          status: 'INVITED'
-        });
-        results.success.push({ user_id, mapping_id: mapping.id });
+        const [[user]] = await pool.execute(
+          'SELECT id FROM users WHERE id = ? AND role = ? AND (? IS NULL OR college_name = ?)',
+          [userId, 'student', college, college]
+        );
+        if (!user) {
+          results.failed.push({ user_id: userId, error: 'Student is unavailable in this institution' });
+          continue;
+        }
+        const [insert] = await pool.execute(
+          `INSERT INTO assessment_user_mappings (unique_id, assessment_administrator_id, user_id, status, attempt_number)
+           SELECT ?, ?, ?, 'INVITED', 1 WHERE NOT EXISTS (
+             SELECT 1 FROM assessment_user_mappings WHERE assessment_administrator_id = ? AND user_id = ?
+           )`,
+          [this.generateUniqueId(), administratorId, userId, administratorId, userId]
+        );
+        if (insert.affectedRows) results.success.push({ user_id: userId, mapping_id: insert.insertId });
+        else results.skipped.push({ user_id: userId, reason: 'Already registered' });
       } catch (error) {
-        results.failed.push({ user_id, error: error.message });
+        if (error.code === 'ER_DUP_ENTRY') {
+          const [[existing]] = await pool.execute(
+            'SELECT id FROM assessment_user_mappings WHERE assessment_administrator_id = ? AND user_id = ? LIMIT 1',
+            [administratorId, userId]
+          );
+          if (existing) {
+            results.skipped.push({ user_id: userId, reason: 'Already registered' });
+            continue;
+          }
+        }
+        results.failed.push({ user_id: userId, error: 'Unable to register student' });
       }
     }
-
     return results;
+  }
+
+  static async eligibleStudents(administratorId, { college, search = '', page = 1, pageSize = 25 }) {
+    const offset = (page - 1) * pageSize;
+    const params = [college, administratorId, `%${search}%`, `%${search}%`, `%${search}%`];
+    const where = `FROM users u WHERE u.role = 'student' AND u.college_name = ?
+      AND NOT EXISTS (SELECT 1 FROM assessment_user_mappings m WHERE m.assessment_administrator_id = ? AND m.user_id = u.id)
+      AND (u.name LIKE ? OR u.email LIKE ? OR u.roll_number LIKE ?)`;
+    const [[{ total }]] = await pool.execute('SELECT COUNT(*) AS total ' + where, params);
+    const [users] = await pool.execute(
+      'SELECT u.id, u.name, u.email, u.roll_number, u.college_name ' + where +
+      ` ORDER BY u.name, u.email, u.id LIMIT ${pageSize} OFFSET ${offset}`, params
+    );
+    return { users, total, page, pageSize };
   }
 
   /**
@@ -217,7 +248,6 @@ class AssessmentUserMapping {
    * Get mappings for an administrator with pagination
    */
   static async getByAdministratorId(assessment_administrator_id, { search, status, page = 1, pageSize = 10 }) {
-    const offset = (page - 1) * pageSize;
     let query = `
       SELECT aum.*,
              u.name as user_name, u.email as user_email
@@ -235,8 +265,8 @@ class AssessmentUserMapping {
 
     if (status) {
       if (status === 'completed') {
-        query += ' AND aum.status IN (?, ?, ?)';
-        params.push('COMPLETED', 'SUBMITTED', 'DISQUALIFIED');
+        query += ' AND aum.status IN (?, ?)';
+        params.push('COMPLETED', 'SUBMITTED');
       } else if (status === 'pending') {
         query += ' AND aum.status IN (?, ?, ?)';
         params.push('NOT_STARTED', 'INVITED', 'PENDING');
@@ -252,18 +282,27 @@ class AssessmentUserMapping {
       }
     }
 
-    // Get total count
-    const countQuery = query.replace('SELECT aum.*,\n             u.name as user_name, u.email as user_email', 'SELECT COUNT(*) as total');
-    const [countRows] = await pool.execute(countQuery, params);
+    // Count all latest attempts for this configuration, independent of the filters.
+    const [[totals]] = await pool.execute(`
+      SELECT COUNT(*) AS total,
+             COALESCE(SUM(status IN ('NOT_STARTED','INVITED','PENDING')), 0) AS pending,
+             COALESCE(SUM(status = 'IN_PROGRESS'), 0) AS inprogress,
+             COALESCE(SUM(status IN ('COMPLETED','SUBMITTED')), 0) AS completed,
+             COALESCE(SUM(status = 'DISQUALIFIED'), 0) AS disqualified
+      FROM assessment_user_mappings aum
+      WHERE aum.assessment_administrator_id = ?
+        AND aum.attempt_number = (SELECT MAX(latest.attempt_number) FROM assessment_user_mappings latest
+          WHERE latest.assessment_administrator_id = aum.assessment_administrator_id AND latest.user_id = aum.user_id)
+    `, [assessment_administrator_id]);
+    const [countRows] = await pool.execute(query.replace(`SELECT aum.*,
+             u.name as user_name, u.email as user_email`, 'SELECT COUNT(*) as total'), params);
     const total = countRows[0].total;
-
-    // Get paginated results
-    query += ' ORDER BY aum.created_at DESC';
-    query += ` LIMIT ${parseInt(pageSize)} OFFSET ${parseInt(offset)}`;
+    page = Math.min(page, Math.max(1, Math.ceil(total / pageSize)));
+    query += ' ORDER BY u.name, u.email, u.id';
+    query += ` LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
     const [latestRows] = await pool.execute(query, params);
     const userIds = latestRows.map(row => row.user_id);
-    const [rows] = userIds.length ? await pool.execute(`SELECT aum.*, u.name as user_name, u.email as user_email FROM assessment_user_mappings aum JOIN users u ON aum.user_id = u.id WHERE aum.assessment_administrator_id = ? AND aum.user_id IN (${userIds.map(() => '?').join(',')}) ORDER BY aum.created_at DESC`, [assessment_administrator_id, ...userIds]) : [[]];
-
+    const [rows] = userIds.length ? await pool.execute(`SELECT aum.*, u.name as user_name, u.email as user_email FROM assessment_user_mappings aum JOIN users u ON aum.user_id = u.id WHERE aum.assessment_administrator_id = ? AND aum.user_id IN (${userIds.map(() => '?').join(',')}) ORDER BY u.name, u.email, u.id, aum.attempt_number DESC`, [assessment_administrator_id, ...userIds]) : [[]];
     const mappings = rows.map(row => ({
       ...row,
       segment_wise_scores: this.safeJsonParse(row.segment_wise_scores)
@@ -271,6 +310,7 @@ class AssessmentUserMapping {
 
     return {
       mappings,
+      totals,
       total,
       page: parseInt(page),
       pageSize: parseInt(pageSize),
@@ -335,17 +375,43 @@ class AssessmentUserMapping {
     const total = countRows[0].total;
 
     // Get paginated results
-    query += ' ORDER BY aum.created_at DESC';
+    query += ' ORDER BY aum.created_at DESC, aum.id DESC';
     query += ` LIMIT ${parseInt(pageSize)} OFFSET ${parseInt(offset)}`;
     const [rows] = await pool.execute(query, params);
 
-    const mappings = rows.map(row => ({
-      ...row,
-      segment_wise_scores: this.safeJsonParse(row.segment_wise_scores),
-      total_attempts: row.total_attempts || 1,   // attempts already used
-      max_attempts: row.max_attempts || 1,        // attempts allowed (from access config)
-      current_attempt: row.attempt_number || 1
-    }));
+    const adminIds = rows.map(row => row.assessment_administrator_id);
+    const [configs] = adminIds.length ? await pool.execute(
+      `SELECT * FROM scoring_configs WHERE assessment_administrator_id IN (${adminIds.map(() => '?').join(',')})`,
+      adminIds
+    ) : [[]];
+    const configById = new Map(configs.map(config => [config.assessment_administrator_id, config]));
+    const mappings = rows.map(row => {
+      const config = configById.get(row.assessment_administrator_id);
+      const finished = ['COMPLETED', 'SUBMITTED', 'DISQUALIFIED'].includes(row.status);
+      const resultsAvailable = finished && isReleased(config?.show_score_at_end, config?.show_score_scheduled_time);
+      const totalAttempts = Number(row.total_attempts || 1);
+      const maxAttempts = Number(row.max_attempts || 1);
+      return {
+        id: row.user_mapping_id,
+        user_mapping_id: row.user_mapping_id,
+        completed_at: row.submitted_at || row.assessment_ended_time,
+        administrator_name: row.administrator_name,
+        assessment_title: row.assessment_title,
+        assessment_description: row.assessment_description,
+        status: row.status,
+        total_time: row.total_time,
+        start_date_time: row.start_date_time,
+        end_date_time: row.end_date_time,
+        results_available: resultsAvailable,
+        score: resultsAvailable ? Number(row.percentage_score) : null,
+        passed: resultsAvailable ? row.status !== 'DISQUALIFIED' && Boolean(row.passed) : null,
+        total_attempts: totalAttempts,
+        max_attempts: maxAttempts,
+        current_attempt: row.attempt_number || 1,
+        can_retake: finished && totalAttempts < maxAttempts && !isAssessmentExpired(row.end_date_time),
+        can_start: !isAssessmentNotStartedYet(row.start_date_time) && !isAssessmentExpired(row.end_date_time)
+      };
+    });
 
     return {
       assessments: mappings,
@@ -1055,7 +1121,7 @@ class AssessmentUserMapping {
          percentage_score = ?,
          passed = ?,
          segment_wise_scores = ?
-       WHERE id = ?`,
+       WHERE id = ? AND status = 'IN_PROGRESS'`,
       [scores.total_score, scores.percentage_score, passed, JSON.stringify(scores.segment_scores), id]
     );
 
@@ -1370,11 +1436,11 @@ class AssessmentUserMapping {
    * Submit feedback
    */
   static async submitFeedback(id, { rating, comment }) {
-    await pool.execute(
-      'UPDATE assessment_user_mappings SET feedback_rating = ?, feedback_comment = ? WHERE id = ?',
-      [rating, comment, id]
+    const [result] = await pool.execute(
+      'UPDATE assessment_user_mappings SET feedback_rating = ?, feedback_comment = ? WHERE id = ? AND feedback_rating IS NULL',
+      [rating, comment ?? null, id]
     );
-    return true;
+    return result.affectedRows === 1;
   }
 
   /**

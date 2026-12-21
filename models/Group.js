@@ -68,7 +68,8 @@ class Group {
       `SELECT u.id, u.name, u.email, u.roll_number, u.department, u.section 
        FROM group_members gm 
        JOIN users u ON gm.user_id = u.id 
-       WHERE gm.group_id = ? 
+       JOIN \`groups\` g ON g.id = gm.group_id AND g.college_name = u.college_name
+       WHERE u.role = 'student' AND gm.group_id = ?
        ORDER BY u.name`,
       [groupId]
     );

@@ -9,7 +9,8 @@ class QuestionBank {
              l.name as level_name,
              c.name as category_name,
              u.name as created_by_name,
-             (SELECT COUNT(*) FROM questions q WHERE q.question_bank_id = qb.id) as question_count
+             (SELECT COUNT(*) FROM questions q WHERE q.question_bank_id = qb.id) as question_count,
+             (SELECT COUNT(*) FROM questions q JOIN programming_questions pq ON pq.question_id = q.id WHERE q.question_bank_id = qb.id) as programming_question_count
       FROM question_banks qb
       LEFT JOIN statuses s ON qb.status_id = s.id
       LEFT JOIN institutions i ON qb.institution_id = i.id

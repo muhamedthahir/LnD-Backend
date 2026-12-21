@@ -5,6 +5,7 @@ const AssessmentSegment = require('../models/AssessmentSegment');
 const ProgrammingQuestion = require('../models/ProgrammingQuestion');
 const AssessmentAdministrator = require('../models/AssessmentAdministrator');
 const AssessmentUserMapping = require('../models/AssessmentUserMapping');
+const assessmentInvitation = require('../services/assessmentInvitationService');
 const MCQSubmission = require('../models/MCQSubmission');
 const ProgrammingSubmission = require('../models/ProgrammingSubmission');
 const {
@@ -139,12 +140,12 @@ const createAssessment = async (req, res) => {
   try {
     const { title, description, institution_id, topic_id, tags } = req.body;
 
-    if (!title) {
+    if (typeof title !== "string" || !title.trim()) {
       return res.status(400).json({ error: 'Title is required' });
     }
 
     const assessment = await Assessment.create({
-      title,
+      title: title.trim(),
       description,
       institution_id: req.assessmentInstitutionId ?? institution_id,
       topic_id,
@@ -268,6 +269,19 @@ const updateAssessmentStatus = async (req, res) => {
       return res.status(400).json({ error: 'Invalid status' });
     }
 
+    if (status === 'PUBLISHED') {
+      const segments = await AssessmentSegment.getByAssessmentId(id);
+      if (!segments.length) return res.status(400).json({ error: 'Add at least one segment before publishing' });
+      for (const segment of segments) {
+        if (segment.question_source === 'BANK') {
+          const [[bank]] = await pool.execute('SELECT id FROM question_banks WHERE id = ?', [segment.question_bank_id]);
+          if (!bank) return res.status(400).json({ error: `Choose a question bank for ${segment.name}` });
+        } else if (segment.question_source === 'POOL' && !Number(segment.programming_question_count) && !Number(segment.mcq_question_count)) {
+          return res.status(400).json({ error: `Add questions to ${segment.name} before publishing` });
+        }
+      }
+    }
+
     await Assessment.updateStatus(id, status, req.user.id);
     res.json({ message: 'Assessment status updated successfully' });
   } catch (error) {
@@ -305,23 +319,41 @@ const duplicateAssessment = async (req, res) => {
 /**
  * Create segment
  */
+const validateSegmentFields = async (data, institutionId, current = {}) => {
+  if (data.name !== undefined && (typeof data.name !== 'string' || !data.name.trim())) return 'Segment name is required';
+  if (data.segment_duration !== undefined && (!Number.isSafeInteger(data.segment_duration) || data.segment_duration <= 0 || data.segment_duration % 60 !== 0)) {
+    return 'Segment duration must be a positive whole number of minutes';
+  }
+  const source = data.question_source ?? current.question_source ?? 'POOL';
+  if (!['POOL', 'BANK'].includes(source)) return 'Invalid question source';
+  if (source === 'BANK') {
+    const bankId = data.question_bank_id ?? current.question_bank_id;
+    if (!/^\d+$/.test(String(bankId))) return 'Select a question bank';
+    const [[bank]] = await pool.execute('SELECT institution_id FROM question_banks WHERE id = ?', [bankId]);
+    if (!bank || (institutionId != null && Number(institutionId) !== Number(bank.institution_id))) return 'Question bank is unavailable';
+  }
+  return null;
+};
+
 const createSegment = async (req, res) => {
   try {
     const { assessment_id, name, description, segment_duration, allow_back_navigation, is_locked, question_source, question_bank_id, allowed_language_ids } = req.body;
 
-    if (!assessment_id || !name) {
+    if (!assessment_id || typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Assessment ID and name are required' });
     }
 
+    const validation = await validateSegmentFields(req.body, req.assessmentInstitutionId);
+    if (validation) return res.status(400).json({ error: validation });
     const segment = await AssessmentSegment.create({
       assessment_id,
-      name,
+      name: name.trim(),
       description,
-      segment_duration: segment_duration || 1800,
+      segment_duration: segment_duration ?? 1800,
       allow_back_navigation,
       is_locked,
       question_source,
-      question_bank_id,
+      question_bank_id: question_source === 'BANK' ? question_bank_id : null,
       allowed_language_ids,
       created_by: req.user.id
     });
@@ -377,8 +409,13 @@ const updateSegment = async (req, res) => {
     const { id } = req.params;
     const { name, description, segment_duration, allow_back_navigation, is_locked, negative_marking_enabled, question_source, question_bank_id, allowed_language_ids } = req.body;
 
+    const current = await AssessmentSegment.findById(id);
+    if (!current) return res.status(404).json({ error: 'Segment not found' });
+    const validation = await validateSegmentFields(req.body, req.assessmentInstitutionId, current);
+    if (validation) return res.status(400).json({ error: validation });
+
     await AssessmentSegment.update(id, {
-      name,
+      name: name?.trim(),
       description,
       segment_duration,
       allow_back_navigation,
@@ -443,6 +480,22 @@ const addProgrammingQuestion = async (req, res) => {
 
     // Support both single and bulk add
     const segmentId = segment_id || assessment_segment_id;
+    const segment = await AssessmentSegment.findById(segmentId);
+    if (!segment) return res.status(404).json({ error: 'Segment not found' });
+    if (segment.question_source === 'BANK') return res.status(400).json({ error: 'Cannot add pool questions to a bank segment' });
+    const ids = programming_question_ids ?? [question_id];
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => !/^\d+$/.test(String(id)))) {
+      return res.status(400).json({ error: 'Invalid question selection' });
+    }
+    if (req.assessmentInstitutionId != null) {
+      const uniqueIds = [...new Set(ids.map(String))];
+      const [allowed] = await pool.execute(
+        `SELECT q.id FROM questions q JOIN question_banks b ON q.question_bank_id = b.id WHERE b.institution_id = ? AND q.id IN (${uniqueIds.map(() => '?').join(',')})`,
+        [req.assessmentInstitutionId, ...uniqueIds]
+      );
+      if (allowed.length !== uniqueIds.length) return res.status(403).json({ error: 'Question access denied' });
+    }
+
     
     // If programming_question_ids array is provided, do bulk add
     if (programming_question_ids && Array.isArray(programming_question_ids)) {
@@ -521,6 +574,22 @@ const addMCQQuestion = async (req, res) => {
 
     // Support both single and bulk add
     const segmentId = segment_id || assessment_segment_id;
+    const segment = await AssessmentSegment.findById(segmentId);
+    if (!segment) return res.status(404).json({ error: 'Segment not found' });
+    if (segment.question_source === 'BANK') return res.status(400).json({ error: 'Cannot add pool questions to a bank segment' });
+    const ids = mcq_question_ids ?? [question_id];
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => !/^\d+$/.test(String(id)))) {
+      return res.status(400).json({ error: 'Invalid question selection' });
+    }
+    if (req.assessmentInstitutionId != null) {
+      const uniqueIds = [...new Set(ids.map(String))];
+      const [allowed] = await pool.execute(
+        `SELECT q.id FROM questions q JOIN question_banks b ON q.question_bank_id = b.id WHERE b.institution_id = ? AND q.id IN (${uniqueIds.map(() => '?').join(',')})`,
+        [req.assessmentInstitutionId, ...uniqueIds]
+      );
+      if (allowed.length !== uniqueIds.length) return res.status(403).json({ error: 'Question access denied' });
+    }
+
     
     // If mcq_question_ids array is provided, do bulk add
     if (mcq_question_ids && Array.isArray(mcq_question_ids)) {
@@ -765,15 +834,17 @@ const deleteAdministrator = async (req, res) => {
  */
 const inviteUsers = async (req, res) => {
   try {
-    const { administrator_id, user_ids } = req.body;
+    const { administrator_id, user_ids, college } = req.body;
 
-    if (!administrator_id || !user_ids || !Array.isArray(user_ids)) {
+    if (!administrator_id || !Array.isArray(user_ids) || user_ids.length === 0 || user_ids.some(id => !/^\d+$/.test(String(id)))) {
       return res.status(400).json({ error: 'Administrator ID and user IDs are required' });
     }
 
-    const result = await AssessmentUserMapping.bulkInvite(administrator_id, user_ids);
+    const institution = req.user.role === 'college_admin' ? req.user.college_name : college;
+    if (!institution) return res.status(400).json({ error: 'Institution is required' });
+    const result = await AssessmentUserMapping.bulkInvite(administrator_id, user_ids, institution);
     res.status(201).json({
-      message: 'Users invited successfully',
+      message: 'Participant registration processed',
       result
     });
   } catch (error) {
@@ -793,14 +864,31 @@ const getUserMappings = async (req, res) => {
     const result = await AssessmentUserMapping.getByAdministratorId(administrator_id, {
       search,
       status,
-      page: parseInt(page),
-      pageSize: parseInt(pageSize)
+      page: Math.max(1, parseInt(page, 10) || 1),
+      pageSize: Math.max(1, Math.min(100, parseInt(pageSize, 10) || 10))
     });
 
     res.json(result);
   } catch (error) {
     console.error('Error fetching user mappings:', error);
     res.status(500).json({ error: 'Failed to fetch user mappings' });
+  }
+};
+
+const getEligibleStudents = async (req, res) => {
+  const college = req.user.role === 'college_admin' ? req.user.college_name : req.query.college;
+  if (typeof college !== 'string' || !college.trim()) return res.status(400).json({ error: 'Institution is required' });
+  try {
+    const students = await AssessmentUserMapping.eligibleStudents(req.params.administrator_id, {
+      college,
+      search: typeof req.query.search === 'string' ? req.query.search.trim() : '',
+      page: Math.max(1, parseInt(req.query.page, 10) || 1),
+      pageSize: Math.max(1, Math.min(100, parseInt(req.query.pageSize, 10) || 25))
+    });
+    res.json(students);
+  } catch (error) {
+    console.error('Error fetching eligible students:', error);
+    res.status(500).json({ error: 'Failed to fetch eligible students' });
   }
 };
 
@@ -839,7 +927,14 @@ const downloadAssessmentReport = async (req, res) => {
       [administrator_id]
     );
 
-    const statusCounts = mappingRows.reduce(
+    const latestAttempts = new Map();
+    for (const row of mappingRows) {
+      const previous = latestAttempts.get(row.user_id);
+      if (!previous || Number(row.attempt_number) > Number(previous.attempt_number)) {
+        latestAttempts.set(row.user_id, row);
+      }
+    }
+    const statusCounts = Array.from(latestAttempts.values()).reduce(
       (acc, row) => {
         acc.total += 1;
         acc[row.status] = (acc[row.status] || 0) + 1;
@@ -901,13 +996,13 @@ const downloadAssessmentReport = async (req, res) => {
 
     const statusHeaderRow = addSectionHeader('User Status Summary');
     const statusStartRow = sheet1Rows.length;
-    let notStartedCount = statusCounts.total - takenCount;
+    const notStartedCount = ['NOT_STARTED', 'INVITED', 'PENDING'].reduce((sum, status) => sum + (statusCounts[status] || 0), 0);
     sheet1Rows.push(
       ['Total Users', statusCounts.total || 0],
       ['Users Taken Assessment', takenCount],
       ['Users Not Started', notStartedCount || 0],
       ['Users In Progress', statusCounts.IN_PROGRESS || 0],
-      ['Users Completed', statusCounts.COMPLETED || 0],
+      ['Users Completed', (statusCounts.COMPLETED || 0) + (statusCounts.SUBMITTED || 0)],
       ['Users Disqualified', statusCounts.DISQUALIFIED || 0]
     );
     sections.push({
@@ -1147,9 +1242,14 @@ const downloadAssessmentReport = async (req, res) => {
         segmentTimeRemainingMap[key] = row.time_remaining ?? '';
       });
 
+      const [timingColumns] = await pool.execute(
+        "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('mcq_submissions', 'programming_submissions') AND COLUMN_NAME = 'time_taken_ms'"
+      );
+      const timingField = table => timingColumns.some(column => column.TABLE_NAME === table)
+        ? 'time_taken_ms' : 'NULL AS time_taken_ms';
       const [mcqRows] = await pool.execute(
         `SELECT assessment_user_mapping_id, assessment_segment_id, mcq_question_id,
-                best_score, time_taken_ms, last_selected_options
+                best_score, ${timingField('mcq_submissions')}, last_selected_options
          FROM mcq_submissions
          WHERE assessment_user_mapping_id IN (${mappingIds.map(() => '?').join(',')})`,
         mappingIds
@@ -1174,7 +1274,7 @@ const downloadAssessmentReport = async (req, res) => {
 
       const [progRows] = await pool.execute(
         `SELECT assessment_user_mapping_id, assessment_segment_id, programming_question_id,
-                best_score, max_score, best_test_cases_passed, test_cases_total, time_taken_ms,
+                best_score, max_score, best_test_cases_passed, test_cases_total, ${timingField('programming_submissions')},
                 last_submitted_code, best_submitted_code
          FROM programming_submissions
          WHERE assessment_user_mapping_id IN (${mappingIds.map(() => '?').join(',')})`,
@@ -1545,7 +1645,7 @@ const extendTime = async (req, res) => {
     const { mapping_id } = req.params;
     const minutes = Number(req.body.minutes);
 
-    if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 180) {
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 180) {
       return res.status(400).json({ error: 'Minutes must be between 1 and 180' });
     }
 
@@ -1561,7 +1661,10 @@ const extendTime = async (req, res) => {
     }
 
     const admin = await AssessmentAdministrator.findById(mapping.assessment_administrator_id);
-    const timingMode = admin?.timing_config?.timing_mode || 'OVERALL';
+    const timingMode = admin?.timing_config?.timing_mode;
+    if (!['OVERALL', 'SEGMENT_WISE', 'BOTH'].includes(timingMode)) {
+      return res.status(409).json({ error: 'Assessment timing configuration is unavailable' });
+    }
     const extraSeconds = Math.round(minutes * 60);
 
     const updated = await AssessmentUserMapping.extendTime(mapping_id, extraSeconds, timingMode);
@@ -1637,21 +1740,31 @@ const deleteUserMapping = async (req, res) => {
  */
 const sendInvitation = async (req, res) => {
   try {
-    const { mapping_id } = req.params;
-
-    const mapping = await AssessmentUserMapping.findById(mapping_id);
-    if (!mapping) {
-      return res.status(404).json({ error: 'Mapping not found' });
-    }
-
-    await AssessmentUserMapping.markMailSent(mapping_id);
-    
-    // TODO: Actually send email here
-    
-    res.json({ message: 'Invitation sent successfully' });
+    const result = await assessmentInvitation.send(req.params.mapping_id, req.user.id);
+    if (result.status === 'unavailable') return res.status(503).json({ error: 'Email invitations are unavailable' });
+    if (result.status === 'ineligible') return res.status(409).json({ error: 'Only the latest pending attempt can receive an invitation' });
+    res.json(result);
   } catch (error) {
     console.error('Error sending invitation:', error);
     res.status(500).json({ error: 'Failed to send invitation' });
+  }
+};
+
+const getInvitationSummary = async (req, res) => {
+  try {
+    res.json(await assessmentInvitation.summary(req.params.administrator_id));
+  } catch (error) {
+    res.status(503).json({ available: false, error: 'Email invitations are unavailable' });
+  }
+};
+
+const sendAllInvitations = async (req, res) => {
+  try {
+    const result = await assessmentInvitation.sendAll(req.params.administrator_id, req.user.id, req.body?.retry_failed === true);
+    if (!result.available) return res.status(503).json({ error: 'Email invitations are unavailable' });
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to process invitations' });
   }
 };
 
@@ -2235,9 +2348,12 @@ const submitAssessment = async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
+    if (!['IN_PROGRESS', 'SUBMITTED', 'COMPLETED'].includes(mapping.status)) {
+      return res.status(409).json({ error: 'This attempt cannot be submitted' });
+    }
     let autoGraded = { graded: [], errors: [], skipped: 0 };
     try {
-      autoGraded = await autoGradeSavedDraftsForMapping(mapping_id, {
+      if (mapping.status === 'IN_PROGRESS') autoGraded = await autoGradeSavedDraftsForMapping(mapping_id, {
         userId: mapping.user_id
       });
     } catch (gradeError) {
@@ -2246,10 +2362,16 @@ const submitAssessment = async (req, res) => {
 
     const result = await AssessmentUserMapping.submitAssessment(mapping_id);
 
+    const config = await ScoringConfig.findByAdminId(mapping.assessment_administrator_id);
+    const showScore = result.status !== 'DISQUALIFIED' && require('../utils/resultRelease').isReleased(
+      config?.show_score_at_end, config?.show_score_scheduled_time
+    );
     res.json({
       message: 'Assessment submitted successfully',
-      result,
-      auto_graded: autoGraded
+      show_score: showScore,
+      score: showScore ? Number(result.percentage_score) : undefined,
+      result: { id: result.id, status: result.status },
+      auto_graded: { graded_count: autoGraded.graded.length, error_count: autoGraded.errors.length }
     });
   } catch (error) {
     console.error('Error submitting assessment:', error);
@@ -2321,7 +2443,11 @@ const submitFeedback = async (req, res) => {
     if (!['COMPLETED', 'SUBMITTED'].includes(mapping.status)) return res.status(400).json({ error: 'Complete the assessment before submitting feedback' });
     if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5) return res.status(400).json({ error: 'Rating must be between 1 and 5' });
 
-    await AssessmentUserMapping.submitFeedback(mapping_id, { rating, comment });
+    const config = await ScoringConfig.findByAdminId(mapping.assessment_administrator_id);
+    if (!config?.show_feedback_or_rating) return res.status(403).json({ error: 'Feedback is disabled' });
+    if (mapping.feedback_rating != null) return res.status(409).json({ error: 'Feedback already submitted' });
+    const saved = await AssessmentUserMapping.submitFeedback(mapping_id, { rating, comment });
+    if (!saved) return res.status(409).json({ error: 'Feedback already submitted' });
     res.json({ message: 'Feedback submitted successfully' });
   } catch (error) {
     console.error('Error submitting feedback:', error);
@@ -2515,7 +2641,9 @@ const getAssessmentResult = async (req, res) => {
         display_name: mapping.administrator_name,
         assessment_title: mapping.assessment_title,
         score: derivedPercentage,
-        passed: (scoringConfig?.threshold_type === 'ABSOLUTE_SCORE' ? derivedTotalScore : derivedPercentage) >= threshold,
+        status: mapping.status,
+        threshold_type: scoringConfig?.threshold_type || 'PERCENTAGE',
+        passed: mapping.status !== 'DISQUALIFIED' && (scoringConfig?.threshold_type === 'ABSOLUTE_SCORE' ? derivedTotalScore : derivedPercentage) >= threshold,
         threshold_for_pass: threshold,
         total_questions: questions.length,
         correct_answers: questions.filter(isCorrect).length,
@@ -2523,7 +2651,7 @@ const getAssessmentResult = async (req, res) => {
         marks_obtained: derivedTotalScore,
         total_marks: derivedMaxScore,
         time_taken: Number(mapping.total_time_worked) || 0,
-        show_feedback: Boolean(scoringConfig?.show_feedback_or_rating),
+        show_feedback: mapping.status !== 'DISQUALIFIED' && Boolean(scoringConfig?.show_feedback_or_rating),
         feedback_submitted: mapping.feedback_rating != null,
         segments: detailedSegmentProgress.map(segment => ({id:segment.assessment_segment_id,name:segment.segment_name || segmentMap[segment.assessment_segment_id],percentage:segment.max_score > 0 ? segment.score / segment.max_score * 100 : 0,correct:segment.questions.filter(isCorrect).length,total:segment.total_questions,marks_obtained:segment.score,total_marks:segment.max_score})),
         show_answers: showAnswers,
@@ -2748,8 +2876,8 @@ const saveAnswer = async (req, res) => {
       const submittedCode = typeof answer === 'string' ? answer : answer?.code;
       const languageUsed = req.body.language || answer?.language;
 
-      if (!submittedCode || !submittedCode.trim()) {
-        return res.status(400).json({ error: 'Code is required' });
+      if (typeof submittedCode !== 'string') {
+        return res.status(400).json({ error: 'Code must be text' });
       }
       if (!languageUsed) {
         return res.status(400).json({ error: 'Language is required' });
@@ -3480,6 +3608,7 @@ module.exports = {
   
   // User Mapping
   inviteUsers,
+  getEligibleStudents,
   getUserMappings,
   downloadAssessmentReport,
   allowReattempt,
@@ -3490,6 +3619,8 @@ module.exports = {
   extendTime,
   deleteUserMapping,
   sendInvitation,
+  getInvitationSummary,
+  sendAllInvitations,
   getMyAssessments,
   getStartInfo,
   startAssessment,

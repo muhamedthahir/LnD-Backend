@@ -5,8 +5,9 @@ const MailerTemplate = require('../models/MailerTemplate');
 const MailStatus = require('../models/MailStatus');
 
 // Initialize SES Client
-const getSESClient = () => {
+const getSESClient = (maxAttempts) => {
   return new SESClient({
+    maxAttempts,
     region: process.env.AWS_SES_REGION || process.env.AWS_REGION || 'us-east-1',
     credentials: {
       accessKeyId: process.env.AWS_ACCESS_KEY_ID,
@@ -67,7 +68,8 @@ const sendEmail = async ({
   replyTo,
   templateId = null,
   variables = {},
-  userId = null
+  userId = null,
+  maxAttempts
 }) => {
   const startTime = new Date();
   let mailStatusId = null;
@@ -93,37 +95,28 @@ const sendEmail = async ({
       sent_by: userId
     });
   } catch (err) {
-    console.error('Error creating mail status record:', err);
+    console.error('Error creating mail status record');
   }
 
   // Check if SES is configured
   if (!isSESConfigured()) {
-    console.log('\n========================================');
-    console.log('[SES NOT CONFIGURED] Email details:');
-    console.log(`To: ${to}`);
-    console.log(`From: ${senderEmail}`);
-    console.log(`Subject: ${finalSubject}`);
-    console.log(`Body: ${finalText || finalHtml}`);
-    console.log('========================================\n');
-    
-    // Update status to skipped (no SES configured)
+    const reason = 'SES not configured';
     if (mailStatusId) {
-      await MailStatus.update(mailStatusId, {
-        status: 'skipped',
-        message: 'SES not configured - email logged to console',
-        sent_at: new Date()
-      });
+      try {
+        await MailStatus.update(mailStatusId, {
+          status: 'skipped',
+          message: reason
+        });
+      } catch {
+        console.error('Failed to record skipped email status');
+      }
     }
-    
-    return {
-      success: true,
-      message: 'Email logged (SES not configured)',
-      mailStatusId
-    };
+
+    return { success: false, skipped: true, error: reason, mailStatusId };
   }
 
   try {
-    const sesClient = getSESClient();
+    const sesClient = getSESClient(maxAttempts);
     
     const toAddresses = Array.isArray(to) ? to : [to];
     
@@ -165,16 +158,18 @@ const sendEmail = async ({
     const command = new SendEmailCommand(emailParams);
     const response = await sesClient.send(command);
     
-    console.log(`Email sent successfully to ${to}. MessageId: ${response.MessageId}`);
-    
     // Update mail status to success
     if (mailStatusId) {
-      await MailStatus.update(mailStatusId, {
-        status: 'success',
-        message: `Email sent successfully. MessageId: ${response.MessageId}`,
-        sent_at: new Date(),
-        message_id: response.MessageId
-      });
+      try {
+        await MailStatus.update(mailStatusId, {
+          status: 'success',
+          message: `Email sent successfully. MessageId: ${response.MessageId}`,
+          sent_at: new Date(),
+          message_id: response.MessageId
+        });
+      } catch (error) {
+        console.error('Failed to record successful email status');
+      }
     }
     
     // Update template usage count
@@ -182,7 +177,7 @@ const sendEmail = async ({
       try {
         await MailerTemplate.incrementUsage(templateId);
       } catch (err) {
-        console.error('Error incrementing template usage:', err);
+        console.error('Error incrementing template usage');
       }
     }
     
@@ -193,7 +188,7 @@ const sendEmail = async ({
     };
     
   } catch (error) {
-    console.error('Error sending email via SES:', error);
+    console.error('Error sending email via SES');
     
     // Update mail status to failure
     if (mailStatusId) {
@@ -212,6 +207,7 @@ const sendEmail = async ({
     return {
       success: false,
       error: error.message,
+      unknown: !error.$metadata?.httpStatusCode || error.$metadata.httpStatusCode >= 500,
       mailStatusId
     };
   }
@@ -262,7 +258,7 @@ const sendTemplateEmail = async ({
     });
     
   } catch (error) {
-    console.error('Error sending template email:', error);
+    console.error('Error sending template email');
     return {
       success: false,
       error: error.message
@@ -351,7 +347,7 @@ const verifySESEmail = async (email) => {
       message: `Verification email sent to ${email}. Please check your inbox and click the verification link.`
     };
   } catch (error) {
-    console.error('Error verifying SES email:', error);
+    console.error('Error verifying SES email');
     return {
       success: false,
       error: error.message

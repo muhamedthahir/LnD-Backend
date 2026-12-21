@@ -131,7 +131,7 @@ class CourseAdministration {
       const params = [];
 
       if (filters.college) {
-        query += ' AND (a.college = ? OR EXISTS (SELECT 1 FROM enrollments e2 JOIN users u2 ON u2.id = e2.student_id WHERE e2.administration_id = a.id AND u2.college_name = ?))';
+        query += ' AND (a.college = ? OR (a.college IS NULL AND EXISTS (SELECT 1 FROM enrollments e2 JOIN users u2 ON u2.id = e2.student_id WHERE e2.administration_id = a.id AND u2.college_name = ?)))';
         params.push(filters.college, filters.college);
       }
 
@@ -183,7 +183,7 @@ class CourseAdministration {
       }
 
       if (filters.college) {
-        where += ' AND (a.college = ? OR EXISTS (SELECT 1 FROM enrollments e2 JOIN users u2 ON u2.id = e2.student_id WHERE e2.administration_id = a.id AND u2.college_name = ?))';
+        where += ' AND (a.college = ? OR (a.college IS NULL AND EXISTS (SELECT 1 FROM enrollments e2 JOIN users u2 ON u2.id = e2.student_id WHERE e2.administration_id = a.id AND u2.college_name = ?)))';
         params.push(filters.college, filters.college);
       }
 

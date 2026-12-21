@@ -124,14 +124,6 @@ class InstitutionController {
         } catch (emailError) {
           console.error(`Failed to send OTP email to ${payload.admin_email}:`, emailError);
         }
-
-        // Also log OTP to console for development
-        console.log('\n========================================');
-        console.log(`[OTP GENERATED] College Admin: ${payload.admin_name} (${payload.admin_email})`);
-        console.log(`Institution: ${payload.name}`);
-        console.log(`OTP: ${otp}`);
-        console.log(`Valid for 7 days`);
-        console.log('========================================\n');
       }
 
       const institution = await Institution.findById(institutionId);
@@ -227,14 +219,6 @@ class InstitutionController {
           } catch (emailError) {
             console.error(`Failed to send OTP email to ${admin_email}:`, emailError);
           }
-
-          // Also log OTP to console for development
-          console.log('\n========================================');
-          console.log(`[OTP GENERATED] College Admin: ${admin_name} (${admin_email})`);
-          console.log(`Institution: ${name}`);
-          console.log(`OTP: ${otp}`);
-          console.log(`Valid for 7 days`);
-          console.log('========================================\n');
         }
       }
 
@@ -280,6 +264,14 @@ class InstitutionController {
 
   static async getAllInstitutions(req, res) {
     try {
+      if (req.user.role === 'college_admin') {
+        const name = req.user.college_name?.trim();
+        const own = name && await Institution.findByName(name);
+        if (!own || (own.status && own.status !== 'active')) {
+          return res.status(403).json({ error: 'An active institution is required' });
+        }
+        return res.json({ institutions: [{ id: own.id, name: own.name }] });
+      }
       const institutions = await Institution.getAllActive();
       // Return full institution objects with id and name for dropdown usage (active only)
       res.json({

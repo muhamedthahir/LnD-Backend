@@ -8,6 +8,20 @@ const { generateTokens } = require('../utils/jwt');
 const { sendOTPEmailWithTemplate } = require('../services/sesEmailService');
 const pool = require('../config/db');
 
+async function allowedParticipants(body, college) {
+  const groups = body.candidateType === 'group';
+  const rows = (groups ? body.selectedGroups : body.individualUsers) ?? [];
+  if (!Array.isArray(rows)) return false;
+  const ids = [...new Set(rows.map(row => groups ? row : row?.id))];
+  if (!ids.length) return true;
+  if (!college || ids.some(id => !/^\d+$/.test(String(id)))) return false;
+  const [matches] = await pool.query(groups
+    ? 'SELECT id FROM `groups` WHERE college_name = ? AND id IN (?)'
+    : "SELECT id FROM users WHERE role = 'student' AND college_name = ? AND id IN (?)",
+    [college, ids]);
+  return matches.length === ids.length;
+}
+
 class AdministrationController {
   /**
    * Create a new administration
@@ -53,6 +67,9 @@ class AdministrationController {
         collegeName = currentUser.college_name;
       }
 
+      if (!await allowedParticipants(req.body, collegeName)) {
+        return res.status(403).json({ error: 'Invalid participants for this institution' });
+      }
       // Create administration - will be published when invites are sent
       const adminId = await CourseAdministration.create({
         displayId: displayId || `ADMIN-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`,
@@ -67,27 +84,6 @@ class AdministrationController {
         college: collegeName || null
       });
       
-      // Update users' college_name to match the selected college when enrollments are created
-      // This ensures the college name is correctly reflected in the administration table
-      if (collegeName && collegeName.trim() !== '') {
-        if (candidateType === 'group' && selectedGroups && selectedGroups.length > 0) {
-          // Get all users from selected groups and update their college_name
-          for (const groupId of selectedGroups) {
-            const members = await Group.getMembers(groupId);
-            if (members && members.length > 0) {
-              for (const member of members) {
-                // Update user's college_name to match the selected college
-                await User.update(member.id, { college_name: collegeName });
-              }
-            }
-          }
-        } else if (candidateType === 'individual' && individualUsers && individualUsers.length > 0) {
-          // Update individual users' college_name to match the selected college
-          for (const user of individualUsers) {
-            await User.update(user.id, { college_name: collegeName });
-          }
-        }
-      }
       
       if (candidateType === 'group' && selectedGroups && selectedGroups.length > 0) {
         // Save selected groups for this administration
@@ -277,6 +273,9 @@ class AdministrationController {
         return res.status(403).json({ error: 'You can only update administrations from your institution' });
       }
 
+      if (!await allowedParticipants(req.body, existingAdmin.college || currentUser.college_name || groupCollege || individualCollege)) {
+        return res.status(403).json({ error: 'Invalid participants for this institution' });
+      }
       const success = await CourseAdministration.update(id, {
         administrationName,
         startDate: new Date(startTime),
@@ -289,34 +288,7 @@ class AdministrationController {
 
       // Handle enrollments if provided (from page 2)
       let invitesSent = false;
-      let collegeName = candidateType === 'group' ? groupCollege : individualCollege;
       
-      // college_admin can only use their institution
-      if (currentUser.role === 'college_admin') {
-        collegeName = currentUser.college_name;
-      }
-      
-      // Update users' college_name to match the selected college when enrollments are created
-      // This ensures the college name is correctly reflected in the administration table
-      if (collegeName && collegeName.trim() !== '') {
-        if (candidateType === 'group' && selectedGroups && selectedGroups.length > 0) {
-          // Get all users from selected groups and update their college_name
-          for (const groupId of selectedGroups) {
-            const members = await Group.getMembers(groupId);
-            if (members && members.length > 0) {
-              for (const member of members) {
-                // Update user's college_name to match the selected college
-                await User.update(member.id, { college_name: collegeName });
-              }
-            }
-          }
-        } else if (candidateType === 'individual' && individualUsers && individualUsers.length > 0) {
-          // Update individual users' college_name to match the selected college
-          for (const user of individualUsers) {
-            await User.update(user.id, { college_name: collegeName });
-          }
-        }
-      }
       
       const adminCourseId = existingAdmin.course_id;
       if (candidateType === 'group' && selectedGroups && selectedGroups.length > 0) {
