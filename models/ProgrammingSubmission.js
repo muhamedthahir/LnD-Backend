@@ -52,6 +52,8 @@ class ProgrammingSubmission {
 
     const visiblePassed = Math.max(0, test_cases_passed - hidden_passed);
     const visibleTotal = Math.max(0, test_cases_total - hidden_total);
+    // Assessment scores are earned points. History records a percentage.
+    const historyScore = max_score > 0 ? Math.min(100, Math.max(0, score / max_score * 100)) : 0;
     const historyOutput = JSON.stringify({
       hidden_passed,
       hidden_total,
@@ -86,6 +88,7 @@ class ProgrammingSubmission {
            test_cases_total = ?,
            best_score = CASE WHEN ? THEN ? ELSE best_score END,
            last_score = ?,
+           max_score = ?,
            best_submitted_code = CASE WHEN ? THEN ? ELSE best_submitted_code END,
            best_submitted_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE best_submitted_at END,
            last_submitted_at = CURRENT_TIMESTAMP,
@@ -103,6 +106,7 @@ class ProgrammingSubmission {
           test_cases_total,
           isBestScore, score,
           score,
+          max_score,
           isBestScore, submitted_code,
           isBestScore,
           execution_result ? JSON.stringify(execution_result) : null,
@@ -119,7 +123,7 @@ class ProgrammingSubmission {
         status: historyStatus,
         test_cases_passed,
         test_cases_total,
-        score: score * 100,
+        score: historyScore,
         output: historyOutput
       });
 
@@ -156,7 +160,7 @@ class ProgrammingSubmission {
         status: historyStatus,
         test_cases_passed,
         test_cases_total,
-        score: score * 100,
+        score: historyScore,
         output: historyOutput
       });
 

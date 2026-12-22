@@ -13,7 +13,9 @@ class DockerExecutionService extends EventEmitter {
     this.maxOutputSize = parseInt(process.env.MAX_OUTPUT_SIZE) || 1024 * 1024; // 1MB max output
     
     // SSH Configuration for Piston Server
-    this.pistonHost = process.env.PISTON_SSH_HOST || process.env.PISTON_URL || 'localhost';
+    const endpoint = process.env.PISTON_URL || 'localhost';
+    this.pistonHost = process.env.PISTON_SSH_HOST ||
+      (endpoint.includes('://') ? new URL(endpoint).hostname : endpoint);
     this.pistonSshUser = process.env.PISTON_SSH_USER || 'ubuntu';
     this.pistonSshPort = process.env.PISTON_SSH_PORT || '22';
     this.pistonSshKey = process.env.PISTON_SSH_KEY || ''; // Path to SSH private key
@@ -168,15 +170,23 @@ class DockerExecutionService extends EventEmitter {
   buildSshArgs() {
     const sshArgs = [
       '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'BatchMode=yes',
+      '-o', 'ConnectTimeout=5',
       '-o', 'LogLevel=ERROR',
       '-o', 'ServerAliveInterval=30',
       '-o', 'ServerAliveCountMax=3',
       '-p', this.pistonSshPort,
     ];
     
+    if (this.pistonHost === '65.0.143.239') {
+      const knownHosts = path.resolve(__dirname, '../config/compiler_known_hosts');
+      sshArgs.push('-o', `UserKnownHostsFile="${knownHosts.replaceAll('\\', '/')}"`,
+        '-o', 'GlobalKnownHostsFile=none', '-o', 'HostKeyAlgorithms=ssh-ed25519');
+    }
+
     // Add SSH key if provided
     if (this.pistonSshKey) {
-      sshArgs.push('-i', this.pistonSshKey);
+      sshArgs.push('-o', 'IdentitiesOnly=yes', '-i', this.pistonSshKey);
     }
     
     sshArgs.push(`${this.pistonSshUser}@${this.pistonHost}`);
@@ -194,6 +204,10 @@ class DockerExecutionService extends EventEmitter {
    * @param {Function} onError - Callback for errors
    */
   async executeInteractive(sessionId, language, code, onOutput, onExit, onError) {
+    if (this.pistonSshUser === 'czcompiler') {
+      onError(new Error('Interactive execution is unavailable. Use Save & Run.'));
+      return;
+    }
     try {
       const containerInfo = await this.createContainer(sessionId, language, code);
       const config = containerInfo.config;
@@ -413,18 +427,7 @@ class DockerExecutionService extends EventEmitter {
 
     // Force remove container on remote server via SSH
     try {
-      const sshArgs = [
-        '-o', 'StrictHostKeyChecking=yes',
-        '-o', 'LogLevel=ERROR',
-        '-o', 'ConnectTimeout=5',
-        '-p', this.pistonSshPort,
-      ];
-      
-      if (this.pistonSshKey) {
-        sshArgs.push('-i', this.pistonSshKey);
-      }
-      
-      sshArgs.push(`${this.pistonSshUser}@${this.pistonHost}`);
+      const sshArgs = this.buildSshArgs();
       sshArgs.push(`docker rm -f ${containerInfo.containerName} 2>/dev/null || true`);
 
       const killProcess = spawn('ssh', sshArgs, {

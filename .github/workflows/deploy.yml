@@ -26,6 +26,8 @@ jobs:
           zip -r app.zip . \
             -x "*.git*" \
             -x "node_modules/*" \
+            -x "*.pem" \
+            -x ".ebextensions/03_campuszen_admin.config" \
             -x ".env"
 
       - name: Deploy to Elastic Beanstalk

@@ -1,2 +1,4 @@
 node_modules
 .env
+# Private SSH keys must stay outside source control.
+*.pem
