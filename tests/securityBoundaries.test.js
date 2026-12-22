@@ -56,3 +56,10 @@ test('assessment guard rejects records outside the authenticated institution', a
   await guard({ user, params: { id: '11' }, body: { institution_id: 8 } }, move, () => assert.fail('foreign institution accepted'));
   assert.equal(move.statusCode, 403);
 });
+
+test('public diagnostics do not publish runtime credentials', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  assert.doesNotMatch(source, /\/env-test/);
+  assert.doesNotMatch(source, /AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|process\.env\.DB_PASS/);
+  assert.match(source, /app\.get\('\/health'/);
+});

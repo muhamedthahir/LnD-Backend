@@ -190,24 +190,6 @@ app.get('/health/email', (req, res) => {
 app.get('/', (req, res) => {
   res.send('Backend is running!');
 });
-app.get('/env-test', (req, res) => {
-  res.json({
-    DB_URL: process.env.DB_URL,
-    FRONTEND_URL: process.env.FRONTEND_URL,
-    DB_USER: process.env.DB_USER,
-    USE_SSL: process.env.USE_SSL,
-    SSL_CA_PATH: process.env.SSL_CA_PATH,
-    AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
-    AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
-    AWS_REGION: process.env.AWS_REGION,
-    AWS_SES_REGION: process.env.AWS_SES_REGION,
-    SES_DEFAULT_FROM: process.env.SES_DEFAULT_FROM,
-    PLATFORM_NAME: process.env.PLATFORM_NAME,
-    S3_BUCKET_NAME: process.env.S3_BUCKET_NAME,
-    PISTON_URL: process.env.PISTON_URL,
-    PISTON_PORT: process.env.PISTON_PORT,
-  });
-});
 // Error handling middleware
 app.use((err, req, res, next) => {
   console.error('Request failed:', err.code || err.type || err.name);
